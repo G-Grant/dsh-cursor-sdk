@@ -32,11 +32,21 @@ const POOL_MAX = 8
 const FALLBACK_MODELS = [{ id: 'default', name: 'Auto' }]
 const FALLBACK_EFFORTS = ['low', 'medium', 'high']
 
+/** `"256k"` / `"1m"` / `"256000"` → token count; undefined when unparseable. */
+function parseWindow(value) {
+  const match = /^([0-9.]+)\s*([km])?$/i.exec(String(value).trim())
+  if (match === null) return undefined
+  const scale = match[2] === undefined ? 1 : match[2].toLowerCase() === 'k' ? 1_000 : 1_000_000
+  return Math.round(Number(match[1]) * scale)
+}
+
 export const Config = Schema.object({
   apiKeyEnv: Schema.string().default('CURSOR_API_KEY')
     .description('凭据名：优先从凭据服务解析，其次读取同名环境变量；留空则使用 Cursor CLI 已登录的身份。'),
   cwd: Schema.string().default('')
     .description('Cursor agent 的工作目录，留空使用 DSH 进程当前目录。'),
+  contextWindow: Schema.number().default(256_000)
+    .description('请求的上下文窗口（tokens）。模型目录提供多档时选最接近且不超过此值的档位，并据此上报上下文容量。'),
   models: Schema.array(Schema.object({
     id: Schema.string().required().description('Cursor 模型 id'),
     name: Schema.string().description('下拉列表显示名'),
@@ -250,13 +260,19 @@ function createAdapter(ctx, initial) {
     const list = await sdk.Cursor.models.list(apiKey === undefined ? {} : { apiKey })
     const next = new Map()
     for (const item of list ?? []) {
-      const parameter = (item.parameters ?? []).find(entry =>
+      const parameters = item.parameters ?? []
+      const parameter = parameters.find(entry =>
         entry.id === 'reasoning_effort' || entry.id === 'effort' || entry.id === 'thinking')
+      const contextParam = parameters.find(entry => entry.id === 'context')
       next.set(item.id, {
         name: item.displayName ?? item.id,
         description: item.description,
         paramId: parameter?.id,
         values: (parameter?.values ?? []).map(value => value.value),
+        contextParamId: contextParam?.id,
+        contextValues: (contextParam?.values ?? [])
+          .map(value => ({ value: value.value, size: parseWindow(value.value) }))
+          .filter(value => value.size !== undefined),
       })
     }
     catalog = next
@@ -292,6 +308,21 @@ function createAdapter(ctx, initial) {
       paramId: entry?.paramId ?? 'reasoning_effort',
       overrides,
     }
+  }
+
+  /**
+   * Pick the model's context window: the largest offered size at or below the
+   * configured target, else the smallest offered size. Falls back to the
+   * configured target when the catalog knows nothing about the model.
+   */
+  const windowOf = (id, map) => {
+    const target = Number(config().contextWindow ?? 256_000)
+    const values = map?.get(id)?.contextValues ?? []
+    if (values.length === 0) return { size: target }
+    const sorted = [...values].sort((a, b) => a.size - b.size)
+    const fitting = sorted.filter(value => value.size <= target)
+    const chosen = fitting.length > 0 ? fitting[fitting.length - 1] : sorted[0]
+    return { paramId: map.get(id).contextParamId, value: chosen.value, size: chosen.size }
   }
 
   const wireEffort = (reasoning, effort) => {
@@ -342,6 +373,7 @@ function createAdapter(ctx, initial) {
         name: entry?.name ?? model,
         inputModalities: INPUT_MODALITIES,
         ...entry?.description === undefined ? {} : { description: entry.description },
+        context: { contextWindow: windowOf(model, map).size },
         ...reasoning.efforts.length === 0
           ? {}
           : { reasoning: { efforts: reasoning.efforts, defaultEffort: reasoning.defaultEffort } },
@@ -360,10 +392,15 @@ function createAdapter(ctx, initial) {
       let map
       try { map = await refreshCatalog(false) } catch { map = undefined }
       const reasoning = reasoningOf(modelId, map)
+      const window = windowOf(modelId, map)
       const effort = typeof options.reasoningEffort === 'string' ? options.reasoningEffort : ''
-      const params = effort === '' || reasoning.efforts.length === 0
-        ? []
-        : [{ id: reasoning.paramId, value: wireEffort(reasoning, effort) }]
+      const params = []
+      if (window.paramId !== undefined && window.value !== undefined) {
+        params.push({ id: window.paramId, value: window.value })
+      }
+      if (effort !== '' && reasoning.efforts.length > 0) {
+        params.push({ id: reasoning.paramId, value: wireEffort(reasoning, effort) })
+      }
       const selection = { id: modelId, params }
       const signature = JSON.stringify(selection)
       // Only ordinary conversation turns use the session pool. Auxiliary calls
