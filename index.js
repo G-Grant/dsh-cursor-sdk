@@ -173,6 +173,8 @@ function createAdapter(ctx, initial) {
   const sweep = () => {
     const now = Date.now()
     for (const [key, entry] of pool) {
+      // Never yank an agent out from under a run that is still streaming.
+      if (entry.reserved === true) continue
       if (now - entry.lastUsed > POOL_IDLE_MS) {
         pool.delete(key)
         closeQuietly(entry)
@@ -298,7 +300,7 @@ function createAdapter(ctx, initial) {
     return effort
   }
 
-  return {
+  const adapter = {
     providerInfo: () => ({ id: PROVIDER, name: 'Cursor' }),
 
     // Defaults mirrored from the LlmAdapter base class: the runtime calls these
@@ -308,9 +310,12 @@ function createAdapter(ctx, initial) {
     imageRequestTarget: (provider, model, image) => ({
       width: image.width, height: image.height, maxImageBytes: image.bytes, imageTargetBytes: image.bytes,
     }),
-    async prepareCall(provider, model, signal) {
-      return { model: await this.resolveModel(provider, model, signal), stream: options => this.stream(options) }
-    },
+    // `this` is not relied on: the runtime may hold the adapter object and call
+    // these as plain functions.
+    prepareCall: async (provider, model) => ({
+      model: await adapter.resolveModel(provider, model),
+      stream: options => adapter.stream(options),
+    }),
 
     async listModels() {
       let map
@@ -384,6 +389,10 @@ function createAdapter(ctx, initial) {
       let settled = false
 
       try {
+        if (options.signal?.aborted) {
+          yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'aborted', code: 'ABORTED' } } }
+          return
+        }
         if (agent === undefined) {
           const apiKey = await resolveApiKey(ctx, config().apiKeyEnv ?? 'CURSOR_API_KEY')
           agent = await sdk.Agent.create({
@@ -479,10 +488,15 @@ function createAdapter(ctx, initial) {
 
         const reported = usage ?? result?.usage
         if (reported !== undefined) {
+          // Cursor counts cached prompt tokens inside `inputTokens`, while the
+          // harness treats the three counters as disjoint: subtract them back out
+          // so the context meter is not billed twice.
+          const cacheRead = reported.cacheReadTokens ?? 0
+          const cacheWrite = reported.cacheWriteTokens ?? 0
           yield {
             type: 'usage',
             usage: {
-              inputTokens: reported.inputTokens ?? 0,
+              inputTokens: Math.max(0, (reported.inputTokens ?? 0) - cacheRead - cacheWrite),
               outputTokens: reported.outputTokens ?? 0,
               ...reported.totalTokens === undefined ? {} : { totalTokens: reported.totalTokens },
               ...reported.cacheReadTokens === undefined ? {} : { cacheReadTokens: reported.cacheReadTokens },
@@ -492,6 +506,13 @@ function createAdapter(ctx, initial) {
           }
         }
         if (failure !== undefined) {
+          yield { type: 'finish', reason: { kind: 'error', failure: { message: failure, code: 'PROVIDER_ERROR' } } }
+          return
+        }
+        // Tools are disabled on the agent, so a run with no assistant text and
+        // no streamed reasoning carries nothing: report it instead of a blank reply.
+        if (text === '' && thinking === '') {
+          failure = 'the Cursor run produced no assistant text'
           yield { type: 'finish', reason: { kind: 'error', failure: { message: failure, code: 'PROVIDER_ERROR' } } }
           return
         }
@@ -528,6 +549,7 @@ function createAdapter(ctx, initial) {
       }
     },
   }
+  return adapter
 }
 
 /** Register the Cursor route plus its configurable-provider directory entry. */
