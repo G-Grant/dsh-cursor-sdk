@@ -1,0 +1,6 @@
+# This bundle's own loader layer: it inserts the Cursor provider row.
+- insert:
+    - id: llm-cursor-sdk
+      name: dsh-cursor-sdk
+      config:
+        apiKeyEnv: CURSOR_API_KEY

@@ -1,0 +1,14 @@
+{
+  "meta": {
+    "title": "Cursor SDK",
+    "description": "Use Cursor agent models, with their reasoning levels, as a model provider."
+  },
+  "config": {
+    "apiKeyEnv": "Credential name: resolved from the credential service first, then the same-named environment variable. Leave empty to use the Cursor CLI login.",
+    "cwd": "Working directory for the Cursor agent. Empty means the DSH process directory.",
+    "models": "Optional model overrides; empty means auto-discover from the Cursor catalog.",
+    "models.id": "Cursor model id",
+    "models.name": "Display name in the model dropdown",
+    "models.reasoningEfforts": "Reasoning levels: key is the selectable value, value is what Cursor receives"
+  }
+}
